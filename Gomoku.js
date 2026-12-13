@@ -459,6 +459,7 @@
             resetFreely: () => !!state.game.winner || state.game.board.every(r => r.every(c => c === 0)),
             reset: () => { state.game.reset(); syncState(); },
             getState: () => state.game.getState(),
+            ai: { levels: ['easy', 'medium', 'hard'], play: playAI },
             position: [0, config.boardSize * 0.05 + 0.3, 0],
             scale: 0.16
         });
@@ -594,6 +595,124 @@
             console.error("Failed to load custom piece", e);
         }
         return piece;
+    }
+
+    // --- AI ---
+    // Picks a point for `side` (1 = Black, 2 = White). Returns [row, col] or null.
+    // Each empty point near the stones is scored by the lines it would make for each side
+    // (five, open four, four, open three...): attacking with its own lines, blocking the other's.
+    //   easy: one of the better points, picked loosely, and it misses some threats
+    //   medium: the best point by that score
+    //   hard: also reads broken lines (X X . X) and forks, which medium misses, and checks the
+    //         other side's best answer to each of its top choices
+    const GomokuAI = (() => {
+        const DIRS = [[0, 1], [1, 0], [1, 1], [1, -1]];
+        // The line through (r, c) in one direction if `side` played there: stones in a row, open ends.
+        const lineScore = (b, r, c, side, dr, dc) => {
+            const R = b.length, C = b[0].length;
+            let count = 1, open = 0;
+            for (const k of [1, -1]) {
+                let rr = r + dr * k, cc = c + dc * k;
+                while (rr >= 0 && rr < R && cc >= 0 && cc < C && b[rr][cc] === side) { count++; rr += dr * k; cc += dc * k; }
+                if (rr >= 0 && rr < R && cc >= 0 && cc < C && b[rr][cc] === 0) open++;
+            }
+            if (count >= 5) return 1000000;
+            if (open === 0) return 0;
+            if (count === 4) return open === 2 ? 100000 : 10000;
+            if (count === 3) return open === 2 ? 5000 : 300;
+            if (count === 2) return open === 2 ? 200 : 20;
+            return open === 2 ? 10 : 1;
+        };
+        const pointScore = (b, r, c, side) => {
+            let total = 0;
+            for (const [dr, dc] of DIRS) total += lineScore(b, r, c, side, dr, dc);
+            return total;
+        };
+        // Empty points within 2 of a stone (or the middle on an empty board).
+        const candidates = b => {
+            const R = b.length, C = b[0].length, out = [];
+            let any = false;
+            for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) {
+                if (b[r][c] !== 0) { any = true; continue; }
+                let near = false;
+                for (let dr = -2; dr <= 2 && !near; dr++) for (let dc = -2; dc <= 2; dc++) {
+                    const rr = r + dr, cc = c + dc;
+                    if (rr >= 0 && rr < R && cc >= 0 && cc < C && b[rr][cc] !== 0) { near = true; break; }
+                }
+                if (near) out.push([r, c]);
+            }
+            if (!any) return [[Math.floor(R / 2), Math.floor(C / 2)]];
+            return out;
+        };
+        // Attack is worth a little more than defence, so it finishes its own five before blocking.
+        const ranked = (b, side, defence) => candidates(b).map(([r, c]) => ({
+            r, c, score: pointScore(b, r, c, side) * 1.1 + pointScore(b, r, c, 3 - side) * defence
+        })).sort((x, y) => y.score - x.score);
+        const pick = list => list.length ? list[Math.floor(Math.random() * list.length)] : null;
+        return {
+            choose(board, side, level) {
+                const b = board.map(r => [...r]);
+                const list = ranked(b, side, level === 'easy' ? 0.5 : 1);
+                if (!list.length) return null;
+                let m;
+                if (level === 'easy') {
+                    m = list[0].score >= 1000000 && Math.random() < 0.8 ? list[0] : pick(list.slice(0, 5));
+                } else if (level === 'medium' || list[0].score >= 100000) {
+                    const top = list[0].score;
+                    m = pick(list.filter(x => x.score >= top * 0.98));
+                } else {
+                    // hard: scores every run of 5 points through the point that the other side hasn't
+                    // blocked, so it also sees broken lines (X X . X) and forks that medium misses.
+                    const W = [0, 1, 30, 500, 10000, 1000000];
+                    const windows = (bb, r, c, who) => {
+                        const R = bb.length, C = bb[0].length;
+                        let total = 0;
+                        for (const [dr, dc] of DIRS) for (let start = -4; start <= 0; start++) {
+                            let n = 0, ok = true;
+                            for (let k = start; k < start + 5; k++) {
+                                const rr = r + dr * k, cc = c + dc * k;
+                                if (rr < 0 || rr >= R || cc < 0 || cc >= C) { ok = false; break; }
+                                const v = k === 0 ? who : bb[rr][cc];
+                                if (v === who) n++; else if (v !== 0) { ok = false; break; }
+                            }
+                            if (ok) total += W[n];
+                        }
+                        return total;
+                    };
+                    const rank = (bb, who) => candidates(bb).map(([r, c]) => ({
+                        r, c, score: windows(bb, r, c, who) * 1.1 + windows(bb, r, c, 3 - who)
+                    })).sort((x, y) => y.score - x.score);
+                    const scored = rank(b, side);
+                    if (scored[0].score >= 10000) {
+                        m = scored[0]; // a five to make or a four to answer: no choice to weigh
+                    } else {
+                        // Of its 6 best points, the one that leaves the other side the weakest answer.
+                        let best = -Infinity, picks = [];
+                        for (const x of scored.slice(0, 6)) {
+                            b[x.r][x.c] = side;
+                            const reply = rank(b, 3 - side)[0];
+                            b[x.r][x.c] = 0;
+                            const v = x.score - (reply ? reply.score : 0) * 0.7;
+                            if (v > best) { best = v; picks = [x]; } else if (v === best) picks.push(x);
+                        }
+                        m = pick(picks);
+                    }
+                }
+                return m ? [m.r, m.c] : null;
+            }
+        };
+    })();
+
+    // Makes and syncs the AI's move for `side`, as a click would.
+    function playAI(side, level) {
+        const g = state.game;
+        if (g.winner || g.gameOver || g.currentPlayer !== side) return;
+        const move = GomokuAI.choose(g.board, side, level);
+        const next = move && g.simulatePlay(move[0], move[1]);
+        if (!next) return;
+        const data = stampMove(next, side);
+        data.lastMove.uid = 'ai'; // not the driver's own move, so their turn cooldown doesn't apply
+        syncState(data);
     }
 
     function handleCellClick(row, col) {
@@ -1017,8 +1136,16 @@
     //   getState(): the game's current state object, used when only the seats change,
     //   buttons: [{ text, color, onClick }]   extra buttons beside Reset,
     //   position: [x, y, z] default panel position relative to the root,
-    //   scale: default panel scale (multiplied by config.scoreboardScale)
+    //   scale: default panel scale (multiplied by config.scoreboardScale),
+    //   ai: { levels: ['easy', ...], play(side, level) }   optional computer player (see below)
     // }
+    //
+    // AI: with `ai` set, the panel gets a VS AI button that puts a computer player in a free seat and
+    // then cycles its level (the last level turns it off). The AI's seat is { uid: 'ai', ai: level }
+    // in the synced seats, so everyone sees it. Exactly one client plays for it: the human seated
+    // opposite, or the lowest uid in the space when nobody is seated. That client calls
+    // ai.play(side, level) on the AI's turn, which makes and syncs a move like a click would. Anyone
+    // can click the AI's seat to take it over.
     function createGamePanel(opts) {
         const scene = BS.BanterScene.GetInstance();
         const P = { seats: {}, lastActionTime: 0, data: null, ui: null, building: null, culled: false, notice: '', noticeTimer: null };
@@ -1028,10 +1155,12 @@
             const u = scene.localUser;
             return u && u.uid !== undefined ? { uid: String(u.uid), name: u.name || 'Player' } : null;
         };
-        const present = uid => !!uid && ((scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
+        const AI_UID = 'ai';
+        const isAI = side => !!(P.seats[side] && P.seats[side].ai);
+        const present = uid => !!uid && (String(uid) === AI_UID || (scene.localUser && String(scene.localUser.uid) === String(uid)) || !!(scene.users && scene.users[uid]));
         // Idle: it is that side's turn and nothing has happened for lockTimeout seconds.
         const idle = side => {
-            if (!(config.lockTimeout > 0) || opts.turn() !== side || !P.lastActionTime) return false;
+            if (!(config.lockTimeout > 0) || isAI(side) || opts.turn() !== side || !P.lastActionTime) return false;
             return Date.now() - P.lastActionTime > config.lockTimeout * 1000;
         };
         const free = side => { const s = P.seats[side]; return !s || !present(s.uid) || idle(side); };
@@ -1058,6 +1187,7 @@
             P.seats = (data && data.seats) || {};
             P.lastActionTime = (data && data.lastActionTime) || 0;
             update();
+            checkAI();
         }
         function writeSeats(seats) {
             P.seats = seats;
@@ -1073,6 +1203,10 @@
         function mayMove(side) {
             const seat = P.seats[side];
             if (!seat) return true;
+            if (seat.ai) {
+                notice("The AI is thinking...");
+                return false;
+            }
             const m = me();
             if (m && String(seat.uid) === m.uid) return true;
             if (m && free(side)) {
@@ -1088,7 +1222,7 @@
         }
         function mayReset() {
             if (opts.resetFreely()) return true;
-            const claimed = opts.sides.filter(s => P.seats[s.id]);
+            const claimed = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai);
             if (claimed.length === 0) return true;
             const m = me();
             if (m && claimed.some(s => String(P.seats[s.id].uid) === m.uid)) return true;
@@ -1105,11 +1239,11 @@
             if (seat && String(seat.uid) === m.uid) {
                 writeSeats({ ...P.seats, [side]: null });
                 notice(`You left ${label}`);
-            } else if (!seat || free(side)) {
+            } else if (!seat || seat.ai || free(side)) {
                 const seats = { ...P.seats, [side]: { uid: m.uid, name: m.name } };
                 for (const s of opts.sides) if (s.id !== side && seats[s.id] && String(seats[s.id].uid) === m.uid) seats[s.id] = null;
                 writeSeats(seats);
-                notice(`You took ${label}`);
+                notice(seat && seat.ai ? `You replaced the AI on ${label}` : `You took ${label}`);
             } else {
                 notice(`${label} is taken by ${seat.name}`);
             }
@@ -1118,6 +1252,72 @@
             if (!mayReset()) return;
             opts.reset();
             notice("Game reset");
+        }
+
+        // --- AI player ---
+        const aiName = level => `AI (${level.charAt(0).toUpperCase()}${level.slice(1)})`;
+        const aiSeat = level => ({ uid: AI_UID, name: aiName(level), ai: level });
+        // The one client that plays for the AI: the first human seated, else the lowest uid here.
+        function aiDriver() {
+            const human = opts.sides.map(s => P.seats[s.id]).find(s => s && !s.ai && present(s.uid));
+            if (human) return String(human.uid);
+            const uids = Object.keys(scene.users || {}).map(String);
+            const m = me();
+            if (m && !uids.includes(m.uid)) uids.push(m.uid);
+            return uids.sort()[0] || null;
+        }
+        // VS AI: adds an AI to a free seat (the one the clicker isn't in), then steps through the
+        // levels, then removes it. In a game under way only its seated players (or the host) may.
+        function clickAI() {
+            if (!opts.ai) return;
+            const levels = opts.ai.levels;
+            const m = me();
+            if (!m) return notice("Could not find your user id");
+            const humans = opts.sides.filter(s => P.seats[s.id] && !P.seats[s.id].ai && present(P.seats[s.id].uid));
+            if (!opts.resetFreely() && humans.length > 0 && !humans.some(s => String(P.seats[s.id].uid) === m.uid) && !isHost()) {
+                return notice("Only the seated players can change the AI");
+            }
+            const aiSide = opts.sides.find(s => isAI(s.id));
+            if (aiSide) {
+                const next = levels[levels.indexOf(P.seats[aiSide.id].ai) + 1];
+                writeSeats({ ...P.seats, [aiSide.id]: next ? aiSeat(next) : null });
+                notice(next ? `AI is now ${next}` : "AI removed");
+                return;
+            }
+            const mine = opts.sides.find(s => P.seats[s.id] && String(P.seats[s.id].uid) === m.uid);
+            const open = opts.sides.filter(s => s !== mine && (!P.seats[s.id] || free(s.id)));
+            // Seated: the AI takes the other side. Not seated: it takes the last side, so you can go first.
+            const side = mine ? open[0] : open[open.length - 1];
+            if (!side) return notice("No free seat for the AI");
+            writeSeats({ ...P.seats, [side.id]: aiSeat(levels[0]) });
+            notice(`${aiName(levels[0])} took ${side.label}`);
+        }
+        // On the AI's turn the driver waits a moment (so the move is visible), then plays it, unless
+        // something changed meanwhile. Rechecked on every state and every 2 seconds.
+        const AI = { timer: null, pending: null, at: 0 };
+        function checkAI() {
+            if (!opts.ai) return;
+            const side = opts.turn();
+            const seat = side !== null && side !== undefined ? P.seats[side] : null;
+            const m = me();
+            if (!seat || !seat.ai || !m || aiDriver() !== m.uid) {
+                clearTimeout(AI.timer);
+                AI.timer = null;
+                AI.pending = null;
+                return;
+            }
+            const tag = `${P.lastActionTime}:${side}:${seat.ai}`;
+            // Already moving for this state; try again if our move never came back.
+            if (AI.pending === tag && Date.now() - AI.at < 8000) return;
+            clearTimeout(AI.timer);
+            AI.pending = tag;
+            AI.at = Date.now();
+            AI.timer = setTimeout(() => {
+                AI.timer = null;
+                const now = P.seats[side];
+                if (opts.turn() !== side || !now || !now.ai || `${P.lastActionTime}:${side}:${now.ai}` !== tag) return;
+                try { opts.ai.play(side, now.ai); } catch (e) { console.error(opts.title + ": AI move failed", e); }
+            }, 700 + Math.random() * 600);
         }
 
         // --- Panel ---
@@ -1132,6 +1332,7 @@
             const m = me();
             if (!seat) return `${side.label}: [CLAIM]`;
             if (m && String(seat.uid) === m.uid) return `${side.label}: YOU [LEAVE]`;
+            if (seat.ai) return `${side.label}: ${seat.name} [TAKE]`;
             if (!present(seat.uid)) return `${side.label}: Left [TAKE]`;
             if (idle(side.id)) return `${side.label}: ${seat.name} (idle) [TAKE]`;
             return `${side.label}: ${seat.name}`;
@@ -1143,6 +1344,10 @@
                 ui.status.text = opts.status();
                 ui.notice.text = P.notice;
                 if (ui.mute) ui.mute.text = sounds.muted ? "UNMUTE" : "MUTE";
+                if (ui.ai) {
+                    const aiSide = opts.sides.find(s => isAI(s.id));
+                    ui.ai.text = aiSide ? `AI: ${P.seats[aiSide.id].ai.toUpperCase()}` : "VS AI";
+                }
                 const turn = opts.turn();
                 const m = me();
                 for (const side of opts.sides) {
@@ -1241,6 +1446,7 @@
                 const small = { fontSize: '18px', paddingTop: '8px', paddingBottom: '8px', paddingLeft: '18px', paddingRight: '18px', marginRight: '10px' };
                 await button(actions, "RESET", { backgroundColor: '#c62828', ...small }, clickReset);
                 for (const extra of (opts.buttons || [])) await button(actions, extra.text, { backgroundColor: extra.color || '#1565c0', ...small }, extra.onClick);
+                const aiBtn = opts.ai ? await button(actions, "VS AI", { backgroundColor: '#6a1b9a', ...small }, clickAI) : null;
                 const mute = await button(actions, sounds.muted ? "UNMUTE" : "MUTE", { backgroundColor: '#37474f', ...small }, () => {
                     sounds.muted = !sounds.muted;
                     try { localStorage.setItem(MUTE_KEY, sounds.muted ? '1' : '0'); } catch (e) { }
@@ -1248,7 +1454,7 @@
                 });
                 const noticeLabel = await label(actions, '', { color: '#ff7043', fontSize: '16px', textAlign: 'right', flexGrow: '1' });
 
-                P.ui = { obj, status, seatBtns, mute, notice: noticeLabel };
+                P.ui = { obj, status, seatBtns, mute, ai: aiBtn, notice: noticeLabel };
                 update();
             })().catch(e => console.warn(opts.title + ": could not build the panel", e)).finally(() => {
                 P.building = null;
@@ -1278,6 +1484,7 @@
         // --- Start ---
         if (config.cullDistance > 0) setInterval(checkDistance, 1000);
         setInterval(update, 10000); // so idle and departed players show up
+        if (opts.ai) setInterval(checkAI, 2000); // a driver who left is replaced; a lost AI move is retried
         scene.On("user-joined", () => update());
         // Frees the seats of a player who leaves. Only one player still here (the lowest uid) writes it.
         scene.On("user-left", e => {
@@ -1295,11 +1502,11 @@
             writeSeats(seats);
         });
 
-        const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset };
+        const api = { build, stamp, load, mayMove, notice, update, clickSeat, clickReset, clickAI };
         // For debugging from the browser console: window.__gamePanels[key].debug()
         (window.__gamePanels = window.__gamePanels || {})[opts.key] = {
             ...api,
-            debug: () => ({ culled: P.culled, seats: P.seats, lastActionTime: P.lastActionTime, turn: opts.turn(),
+            debug: () => ({ culled: P.culled, seats: P.seats, aiDriver: opts.ai ? aiDriver() : null, lastActionTime: P.lastActionTime, turn: opts.turn(),
                 ui: P.ui && { status: P.ui.status.text, notice: P.ui.notice.text, seats: Object.fromEntries(Object.entries(P.ui.seatBtns).map(([k, b]) => [k, b.text])) } })
         };
         return api;
