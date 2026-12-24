@@ -81,7 +81,7 @@ Settings can also go in the URL, as in older setups: `https://gomoku.firer.at/Go
 | `boardPosition` | `position`, `board-position` | `0 1.5 0` | Board position (x y z). |
 | `boardRotation` | `rotation`, `board-rotation` | `0 0 0` | Board rotation in degrees (x y z). |
 | `boardScale` | `scale`, `board-scale` | `1` | Board scale: one number, or x y z. |
-| `boardSize` | `board-size` | `15` | Grid size, e.g. 15 or 19. |
+| `boardSize` | `board-size` | `15` | Grid size, e.g. 15 or 19 (5 to 25). |
 | `hideUI` | `hide-ui` | `false` | `true` hides the UI panel (turn, seats, Reset, Mute). |
 | `scoreboardPosition` | `scoreboard-position` | `0 0 0` | Position of the UI panel, relative to the board. `0 0 0` puts it just above the board. The panel turns to face each player. Each player can move their own copy with the bar under it. |
 | `scoreboardRotation` | `scoreboard-rotation` | `0 0 0` | UI panel rotation. |
