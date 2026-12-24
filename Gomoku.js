@@ -779,10 +779,10 @@
 
         const nextState = state.game.simulatePlay(row, col);
         if (nextState) {
+            if (turnOnCooldown(state.game.currentPlayer)) return; // (first: mayMove may take an idle seat, which only the move should write)
             if (!panel.mayMove(state.game.currentPlayer)) return;
             console.log("Gomoku: Locking Input & Sending Move...");
             state.isSyncing = true; state.syncingSince = steadyNow();
-            if (turnOnCooldown(state.game.currentPlayer)) { state.isSyncing = false; return; }
             syncState(stampMove(nextState, state.game.currentPlayer));
         }
     }
